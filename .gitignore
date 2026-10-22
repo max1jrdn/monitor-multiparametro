@@ -1,0 +1,19 @@
+# Configuración local con credenciales
+config.py
+
+# Python
+__pycache__/
+*.py[cod]
+env/
+venv/
+.venv/
+
+# macOS
+.DS_Store
+
+# Qt Designer
+*.ui.autosave
+
+# Volcados de base de datos
+*.sql.bak
+*.db
