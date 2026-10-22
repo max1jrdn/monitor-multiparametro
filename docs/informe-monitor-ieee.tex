@@ -1,0 +1,482 @@
+%=======================================================================
+% Monitor multiparametrico de tres senales
+% Informe en formato IEEE conference
+%
+% Compilar en Overleaf con la clase IEEEtran (disponible por defecto).
+% Motor recomendado: pdfLaTeX.
+%=======================================================================
+
+\documentclass[conference]{IEEEtran}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[spanish,es-nodecimaldot]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\graphicspath{{./}{figuras/}}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+% Evita que babel-spanish cambie el formato de las listas de IEEEtran
+\usepackage{enumitem}
+
+\begin{document}
+
+\title{Monitor multiparamétrico de tres señales fisiológicas\\
+con adquisición en Arduino y procesamiento en Python}
+
+\author{\IEEEauthorblockN{Maximiliano Jordán Ite}
+\IEEEauthorblockA{Escuela de Ingeniería Civil Biomédica\\
+Facultad de Ingeniería, Universidad de Valparaíso\\
+Valparaíso, Chile}}
+
+\maketitle
+
+%=======================================================================
+\begin{abstract}
+Se presenta el diseño e implementación de un monitor multiparamétrico de
+bajo costo capaz de adquirir, procesar, visualizar y registrar tres señales
+fisiológicas de forma simultánea: temperatura corporal mediante termistor
+NTC, pulso periférico por fotopletismografía (PPG) y electrocardiograma
+(ECG). La adquisición se realiza con un Arduino UNO a una frecuencia de
+muestreo de 200~Hz, y el procesamiento, la interfaz gráfica y el
+almacenamiento se implementan en Python con PyQt5, pyqtgraph y MySQL. El
+sistema aplica filtrado digital en modo \emph{streaming} diferenciado por
+señal, calcula la frecuencia cardíaca por dos vías independientes (PPG y
+ECG), evalúa automáticamente la calidad de cada estimación mediante el
+coeficiente de variación de los intervalos entre latidos, genera alertas
+fisiológicas y detecta la desconexión de las entradas analógicas. Los
+parámetros derivados se almacenan en bloques de 10~s en una base de datos
+relacional, con módulos de consulta por intervalo de fecha y hora e
+historial gráfico de frecuencia cardíaca. El uso de dos rutas de
+procesamiento independientes para el ECG --una orientada a la visualización
+y otra a la detección del complejo QRS-- resultó determinante para obtener
+una estimación confiable de la frecuencia cardíaca sin degradar la
+morfología de la señal mostrada en pantalla.
+\end{abstract}
+
+\begin{IEEEkeywords}
+monitor multiparamétrico, electrocardiografía, fotopletismografía,
+filtrado digital, adquisición de señales biomédicas, Arduino, instrumentación
+biomédica.
+\end{IEEEkeywords}
+
+%=======================================================================
+\section{Introducción}
+
+Un monitor de paciente integra, en un mismo equipo, las etapas de
+adquisición analógica, acondicionamiento digital, cálculo de parámetros
+derivados, generación de alarmas y registro histórico. Cada una de esas
+etapas está sujeta a restricciones distintas, y la calidad del resultado
+clínico depende de decisiones de diseño que rara vez son visibles desde la
+interfaz del equipo terminado.
+
+El presente trabajo reproduce esa cadena completa sobre hardware de bajo
+costo, con el objetivo explícito de que cada decisión quede documentada y
+sea verificable. El sistema adquiere tres señales de dinámicas muy distintas
+--temperatura corporal, pulso periférico y actividad eléctrica cardíaca--,
+las acondiciona digitalmente según sus características espectrales
+particulares, calcula la frecuencia cardíaca por dos vías independientes,
+evalúa la calidad de cada medición y almacena los resultados de forma
+persistente.
+
+Los objetivos específicos fueron: \textit{(i)} implementar la adquisición
+simultánea de tres canales analógicos respetando el criterio de muestreo de
+Nyquist~\cite{shannon1949}; \textit{(ii)} diseñar cadenas de filtrado
+digital adecuadas al contenido espectral de cada señal; \textit{(iii)}
+estimar la frecuencia cardíaca de forma robusta y evaluar automáticamente
+su confiabilidad; \textit{(iv)} generar alertas que distingan un hallazgo
+fisiológico de una falla de instrumentación; y \textit{(v)} almacenar los
+parámetros derivados en una base de datos relacional con capacidad de
+consulta histórica.
+
+%=======================================================================
+\section{Materiales y métodos}
+
+\subsection{Arquitectura del sistema}
+
+El sistema se organiza en dos subsistemas comunicados por puerto serie. El
+Arduino UNO realiza la conversión analógico-digital y transmite las muestras
+sin procesar; la totalidad del procesamiento digital, la visualización y la
+persistencia se ejecutan en el computador. Esta división responde a las
+limitaciones de memoria y capacidad de cómputo del ATmega328P, que no
+permite implementar filtros IIR en cascada ni mantener buffers de varios
+segundos.
+
+\begin{table}[!t]
+\renewcommand{\arraystretch}{1.3}
+\caption{Configuración de los canales de adquisición}
+\label{tab:canales}
+\centering
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Pin} & \textbf{Señal} & \textbf{Sensor} & \textbf{Frecuencia} \\
+\midrule
+A0 & Temperatura & NTC 10~k$\Omega$, $\beta = 3950$ & 5~Hz \\
+A1 & Pulso (PPG) & APDS-9008 & 200~Hz \\
+A2 & ECG & Simulador analógico & 200~Hz \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Adquisición y protocolo de transmisión}
+
+El firmware lee las tres entradas analógicas indicadas en la
+Tabla~\ref{tab:canales} y transmite una línea CSV por muestra a
+115\,200~baudios, con el formato
+\texttt{tiempo\_ms, temperatura\_c, ppg\_raw, ecg\_raw, ntc\_adc}.
+
+La quinta columna es una decisión de diseño deliberada: transporta el valor
+ADC \emph{crudo} del termistor, sin la saturación que aplica el cálculo de
+temperatura. Esto permite que el software distinga entre una temperatura
+fuera de rango fisiológico y un conductor desconectado, ya que un canal
+abierto queda eléctricamente flotante y tiende a uno de los rieles del
+conversor, mientras que el valor ya convertido vendría recortado y no
+delataría la falla.
+
+\subsection{Transducción de temperatura}
+
+La resistencia del termistor se obtiene del divisor resistivo
+$5~\mathrm{V} \rightarrow \mathrm{NTC} \rightarrow \mathrm{A0}
+\rightarrow R_{\mathrm{fija}} \rightarrow \mathrm{GND}$ según
+
+\begin{equation}
+R_{\mathrm{NTC}} = R_{\mathrm{fija}}
+\left( \frac{1023}{\mathrm{ADC}} - 1 \right)
+\label{eq:divisor}
+\end{equation}
+
+y la temperatura se calcula con el modelo de parámetro $\beta$ único,
+
+\begin{equation}
+\frac{1}{T} = \frac{1}{T_0} +
+\frac{1}{\beta} \ln \!\left( \frac{R_{\mathrm{NTC}}}{R_0} \right)
+\label{eq:beta}
+\end{equation}
+
+con $R_0 = 10~\mathrm{k}\Omega$ y $T_0 = 298{,}15~\mathrm{K}$. El modelo de
+parámetro $\beta$ es un caso reducido de la formulación de
+Steinhart--Hart~\cite{steinhart1968}, suficiente para el rango acotado de
+temperaturas de interés en esta aplicación.
+
+\subsection{Frecuencia de muestreo}
+
+El filtro pasa-bajos aplicado al ECG se fijó en 35~Hz, de modo que la banda
+útil retenida es 0{,}5--35~Hz, consistente con el ancho de banda recomendado
+para electrocardiografía de monitoreo~\cite{kligfield2007}. El criterio de
+Nyquist~\cite{shannon1949} exige entonces
+
+\begin{equation}
+f_s \geq 2 f_{\max} = 2 \times 35 = 70~\mathrm{Hz}.
+\label{eq:nyquist}
+\end{equation}
+
+La frecuencia adoptada de 200~Hz corresponde a un factor de sobremuestreo de
+aproximadamente $5{,}7\times$ respecto de la componente más alta conservada.
+Ese margen no es redundante: la resolución temporal del instante de
+ocurrencia de cada pico R queda determinada por $1/f_s = 5$~ms, mientras que
+a 70~Hz sería de 14~ms, lo que introduce un error apreciable en los
+intervalos RR y, por consiguiente, en la frecuencia cardíaca estimada.
+Adicionalmente, el margen compensa la ausencia de una etapa de filtrado
+antialiasing analógico dedicada.
+
+El límite superior lo impone el hardware: la conversión analógico-digital
+del ATmega328P requiere del orden de 100~$\mu$s por canal, de modo que las
+tres lecturas consumen aproximadamente 300--400~$\mu$s del presupuesto de
+5000~$\mu$s disponible por iteración.
+
+La temperatura se recalcula de forma independiente a 5~Hz. Un termistor en
+contacto con la piel presenta una constante térmica del orden de segundos,
+por lo que muestrearlo a 200~Hz no aportaría información fisiológica
+adicional y consumiría ancho de banda del enlace serie innecesariamente.
+
+\subsection{Acondicionamiento digital}
+
+El procesamiento se realiza muestra a muestra conservando el estado interno
+de los filtros entre llamadas sucesivas, mediante la implementación en
+secciones de segundo orden de \texttt{scipy.signal}. El filtrado por bloques
+independientes introduciría un transitorio en cada frontera, que se
+manifiesta en pantalla como un escalón periódico y puede ser interpretado
+erróneamente como un latido por el detector de picos. El estado inicial se
+escala con la primera muestra en lugar de inicializarse en cero, lo que
+elimina el transitorio de arranque.
+
+\subsubsection{Pulso (PPG)}
+Filtro pasa-banda Butterworth de orden 2 entre 0{,}5 y 5~Hz, que elimina la
+deriva de línea base y el ruido de alta frecuencia conservando la onda de
+pulso. Esta banda es consistente con el contenido espectral reportado para
+la señal fotopletismográfica~\cite{allen2007}.
+
+\subsubsection{ECG para visualización}
+Cadena compuesta por filtro de mediana de 5 muestras, pasa-altos Butterworth
+de orden 2 en 0{,}5~Hz, pasa-bajos Butterworth de orden 4 en 35~Hz y filtro
+\emph{notch} IIR en 50~Hz con $Q = 30$. El orden de la cadena es relevante:
+el filtro de mediana se aplica \emph{antes} de los filtros recursivos,
+porque un artefacto impulsivo que ingresa a un filtro IIR se propaga durante
+varias muestras a través de su estado interno. La frecuencia del
+\emph{notch} corresponde a la red eléctrica chilena.
+
+\subsubsection{ECG para detección de latidos}
+Ruta independiente con filtro pasa-banda de 5 a 18~Hz, región donde el
+complejo QRS concentra su energía y donde la onda T queda fuertemente
+atenuada. Esta banda es consistente con la empleada por el algoritmo de
+Pan y Tompkins~\cite{pan1985}. Mantener esta ruta separada de la de
+visualización evita el modo de falla clásico de un detector de umbral
+aplicado sobre la señal completa, que consiste en contabilizar ondas T como
+latidos.
+
+\subsection{Detección de latidos y evaluación de calidad}
+
+La detección emplea umbral adaptativo con factor 0{,}70 sobre el máximo de
+la ventana, suavizado de 40~ms y período refractario de 300~ms,
+correspondiente al límite fisiológico de aproximadamente 200~lat/min. Los
+intervalos entre picos se validan contra la ventana 0{,}33--1{,}50~s,
+equivalente a 40--180~lat/min, y la frecuencia resultante se acepta
+únicamente en el rango 40--150~lat/min; fuera de él el sistema reporta
+\texttt{sin\_senal} en lugar de entregar una estimación no respaldada.
+
+La calidad de cada estimación se decide mediante el coeficiente de variación
+de los intervalos entre latidos,
+
+\begin{equation}
+CV = \frac{\sigma_{\mathrm{IBI}}}{\mu_{\mathrm{IBI}}}
+\label{eq:cv}
+\end{equation}
+
+clasificando la señal como \texttt{valida} si $CV \leq 0{,}15$ e
+\texttt{irregular} en caso contrario. Este criterio permite distinguir
+automáticamente una señal limpia de una contaminada o con detección
+errática, sin requerir inspección visual.
+
+\subsection{Detección de desconexión de entradas}
+
+Una entrada analógica desconectada no entrega un valor nulo: queda flotante
+y tiende a uno de los rieles del conversor, o bien entrega una señal
+prácticamente plana. El sistema declara desconexión cuando, en una ventana
+de 1~s con un mínimo de 80 muestras, se cumple alguna de dos condiciones:
+que más del 85~\% de las muestras se encuentre en un riel
+($\mathrm{ADC} \leq 4$ o $\mathrm{ADC} \geq 1019$), o que el rango pico a
+pico de la ventana sea inferior a 3 cuentas de ADC.
+
+Esta distinción entre falla de instrumentación y hallazgo clínico es un
+requisito funcional de los equipos de monitoreo
+electrocardiográfico~\cite{iec60601227}, orientado a evitar alarmas de
+origen técnico interpretadas como eventos del paciente.
+
+\subsection{Persistencia de datos}
+
+El sistema no almacena las muestras crudas. Cada 10~s inserta una fila con
+los parámetros derivados --temperatura, frecuencia cardíaca por PPG,
+frecuencia cardíaca por ECG y la calidad de cada estimación-- en la tabla
+\texttt{registros}. La justificación es que el valor clínico reside en la
+tendencia de los parámetros y no en la forma de onda: almacenar la señal
+completa generaría del orden de 2000 filas por segundo sin aportar
+información al historial.
+
+Las dos consultas implementadas filtran por rango de \texttt{fecha\_hora} y
+ordenan por \texttt{fecha\_hora, id}, por lo que el esquema incorpora un
+índice sobre dicha columna.
+
+%=======================================================================
+\section{Resultados}
+
+\subsection{Operación en tiempo real}
+
+La Fig.~\ref{fig:monitor} muestra el sistema en adquisición simultánea de
+las tres señales. Los latidos detectados aparecen marcados sobre las trazas
+de PPG y ECG, y las tarjetas laterales presentan los parámetros derivados
+junto al estado de las alertas.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{01-monitor-tiempo-real.png}
+\caption{Monitor en funcionamiento. Temperatura, PPG y ECG filtrados en
+tiempo real, con los latidos detectados marcados sobre las trazas, los
+parámetros derivados y el estado de las alertas fisiológicas.}
+\label{fig:monitor}
+\end{figure}
+
+En el registro mostrado, la estimación por ECG entrega 71~lat/min y la
+estimación por PPG 80~lat/min, ambas clasificadas como válidas. La
+discrepancia entre ambas vías es, en sí misma, información diagnóstica: el
+sistema mantiene las dos estimaciones separadas en lugar de promediarlas,
+de modo que una divergencia sostenida permite inferir un problema de
+perfusión periférica o de acoplamiento del sensor óptico antes que una
+alteración del ritmo.
+
+La temperatura indicada es de 28{,}82~$^{\circ}$C y el sistema la reporta
+como ``Temperatura baja''. Este valor corresponde a temperatura ambiente y
+no corporal, dado que el termistor no se encontraba en contacto térmico
+adecuado durante la prueba.
+
+\subsection{Estado sin conexión}
+
+La Fig.~\ref{fig:sinconexion} muestra el comportamiento del sistema antes de
+establecer la comunicación serie. La interfaz distingue explícitamente el
+estado de la base de datos del estado del puerto serie, y presenta
+\texttt{sin\_senal} en lugar de valores residuales.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{02-monitor-sin-conexion.png}
+\caption{Interfaz principal antes de establecer la conexión serie. Los
+indicadores de estado de MySQL y del puerto serie se reportan de forma
+independiente.}
+\label{fig:sinconexion}
+\end{figure}
+
+\subsection{Almacenamiento y consulta}
+
+La Fig.~\ref{fig:busqueda} presenta el módulo de consulta por intervalo de
+fecha y hora, que recupera desde la base de datos los bloques almacenados en
+el rango seleccionado.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{03-busqueda-registros.png}
+\caption{Consulta de registros por intervalo de fecha y hora. La tabla
+muestra los parámetros derivados y la calidad asignada a cada estimación.}
+\label{fig:busqueda}
+\end{figure}
+
+La Fig.~\ref{fig:historial} muestra el historial de frecuencia cardíaca
+reconstruido exclusivamente a partir de los valores almacenados. Las dos
+estimaciones se grafican por separado; la traza correspondiente al ECG
+presenta visiblemente menor dispersión que la obtenida por PPG, resultado
+consistente con la mayor relación señal-ruido del complejo QRS frente a la
+onda de pulso periférico.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{04-historial-frecuencia-cardiaca.png}
+\caption{Historial de frecuencia cardíaca reconstruido desde la base de
+datos. Cada punto corresponde a un bloque de 10~s; los bloques sin
+estimación confiable se omiten para no distorsionar la tendencia.}
+\label{fig:historial}
+\end{figure}
+
+La Fig.~\ref{fig:tabla} muestra la estructura de la tabla \texttt{registros}
+efectivamente implementada.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{05-estructura-tabla-mysql.png}
+\caption{Estructura de la tabla \texttt{registros}. El identificador
+autoincremental actúa como clave primaria y la columna \texttt{fecha\_hora}
+se encuentra indexada.}
+\label{fig:tabla}
+\end{figure}
+
+%=======================================================================
+\section{Discusión}
+
+El resultado más relevante del trabajo es que la separación del
+procesamiento del ECG en dos rutas independientes constituye la diferencia
+entre un detector de latidos funcional y uno inutilizable. La ruta de
+visualización conserva la morfología P-QRS-T necesaria para la
+interpretación, mientras que la ruta de detección, restringida a 5--18~Hz,
+atenúa la onda T lo suficiente como para que un detector de umbral simple
+resulte confiable. Intentar satisfacer ambos requisitos con una única cadena
+de filtrado obliga a un compromiso que degrada al menos uno de los dos
+objetivos.
+
+La evaluación automática de calidad mediante el coeficiente de variación
+cumple una función equivalente a la de los indicadores de calidad de señal
+presentes en los equipos comerciales: permite que el sistema declare la
+ausencia de una estimación confiable en lugar de entregar un número sin
+respaldo, lo que en un contexto clínico constituye un modo de falla
+preferible.
+
+Respecto de la detección de desconexión, la supervisión del valor ADC crudo
+resultó efectiva para los casos de riel y de señal plana. No obstante, un
+pin analógico sin conductor puede quedar eléctricamente flotante y adoptar
+valores intermedios por acoplamiento capacitivo con canales adyacentes, por
+lo que la detección por software no puede garantizarse en todos los
+escenarios. Una solución robusta requeriría una resistencia de polarización
+que fuerce un valor conocido ante la ausencia de sensor.
+
+\subsection{Limitaciones}
+
+El montaje presenta limitaciones que acotan explícitamente su alcance:
+
+\begin{itemize}
+\item La señal de ECG proviene de un simulador analógico. El sistema no
+incorpora circuito de aislación galvánica ni protección de entrada, por lo
+que \textbf{no cumple con la norma IEC 60601-1} y no puede conectarse a una
+persona.
+\item Durante las pruebas se observó acoplamiento entre los canales de PPG y
+ECG. El filtrado reduce el efecto pero no elimina su causa, que es de
+montaje: ambos canales comparten la referencia de tierra del
+microcontrolador y los conductores discurren próximos entre sí.
+\item El filtro \emph{notch} se encuentra fijado en 50~Hz, lo que restringe
+la operación a redes eléctricas de esa frecuencia.
+\item La tabla de registros no incorpora identificador de paciente, de modo
+que el sistema asume un único sujeto monitoreado por sesión.
+\item El termistor sobre la piel mide temperatura superficial, que es
+sistemáticamente inferior a la temperatura central. Los umbrales de alerta
+empleados corresponden a rangos de temperatura corporal de adulto en reposo
+y no fueron calibrados contra un termómetro clínico de referencia.
+\end{itemize}
+
+%=======================================================================
+\section{Conclusiones}
+
+Se implementó un monitor multiparamétrico funcional que integra adquisición
+analógica de tres señales fisiológicas, filtrado digital diferenciado por
+señal, estimación de frecuencia cardíaca por dos vías independientes,
+evaluación automática de calidad, alertas fisiológicas y de instrumentación,
+y almacenamiento persistente con módulos de consulta histórica.
+
+El empleo de dos rutas de procesamiento distintas para el ECG resultó ser la
+decisión de diseño determinante del trabajo. La evaluación de calidad
+mediante el coeficiente de variación de los intervalos entre latidos, junto
+con la comparación contra rangos fisiológicos, aproxima el comportamiento
+del sistema al de un monitor clínico en cuanto a la interpretación de sus
+propias mediciones.
+
+Como trabajo futuro se plantea la calibración del canal de temperatura
+contra un instrumento de referencia, la incorporación de una etapa de
+aislación que permita la adquisición sobre sujeto real conforme a la norma
+aplicable, la parametrización de la frecuencia del filtro \emph{notch}, y la
+extensión del esquema de base de datos para la gestión de múltiples
+pacientes.
+
+%=======================================================================
+\begin{thebibliography}{9}
+
+\bibitem{shannon1949}
+C.~E. Shannon, ``Communication in the presence of noise,''
+\emph{Proc. IRE}, vol.~37, no.~1, pp.~10--21, Jan. 1949,
+doi: 10.1109/JRPROC.1949.232969.
+
+\bibitem{steinhart1968}
+J.~S. Steinhart and S.~R. Hart, ``Calibration curves for thermistors,''
+\emph{Deep-Sea Res. Oceanogr. Abstr.}, vol.~15, no.~4, pp.~497--503,
+Aug. 1968, doi: 10.1016/0011-7471(68)90057-0.
+
+\bibitem{kligfield2007}
+P.~Kligfield \emph{et al.}, ``Recommendations for the standardization and
+interpretation of the electrocardiogram: Part I: The electrocardiogram and
+its technology,'' \emph{Circulation}, vol.~115, no.~10, pp.~1306--1324,
+Mar. 2007, doi: 10.1161/CIRCULATIONAHA.106.180200.
+
+\bibitem{allen2007}
+J.~Allen, ``Photoplethysmography and its application in clinical
+physiological measurement,'' \emph{Physiol. Meas.}, vol.~28, no.~3,
+pp.~R1--R39, Mar. 2007, doi: 10.1088/0967-3334/28/3/R01.
+
+\bibitem{pan1985}
+J.~Pan and W.~J. Tompkins, ``A real-time QRS detection algorithm,''
+\emph{IEEE Trans. Biomed. Eng.}, vol.~BME-32, no.~3, pp.~230--236,
+Mar. 1985, doi: 10.1109/TBME.1985.325532.
+
+\bibitem{iec60601227}
+\emph{Medical Electrical Equipment --- Part 2-27: Particular Requirements
+for the Basic Safety and Essential Performance of Electrocardiographic
+Monitoring Equipment}, IEC 60601-2-27:2011, International Electrotechnical
+Commission, Geneva, Switzerland, 2011.
+
+\end{thebibliography}
+
+\end{document}

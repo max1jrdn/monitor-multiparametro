@@ -1,0 +1,9 @@
+# Monitor multiparamétrico — dependencias de Python
+# Versiones con las que el proyecto fue desarrollado y probado.
+
+PyQt5==5.15.11
+pyqtgraph==0.13.7
+numpy==1.26.4
+scipy==1.13.1
+pyserial==3.5
+mysql-connector-python==9.0.0
